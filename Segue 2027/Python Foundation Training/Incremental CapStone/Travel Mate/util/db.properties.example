@@ -1,0 +1,9 @@
+# Copy this file to db.properties and fill in your own server details.
+# db.properties is ignored by git so credentials never reach GitHub.
+
+[db]
+driver=ODBC Driver 17 for SQL Server
+server=localhost\SQLEXPRESS
+database=TravelMate
+trusted_connection=yes
+trust_server_certificate=yes
