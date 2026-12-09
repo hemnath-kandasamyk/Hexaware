@@ -1,0 +1,622 @@
+================================================================================
+                        TRAVELMATE - TRAVEL BOOKING SYSTEM
+                          COMPLETE PROJECT EXPLANATION
+================================================================================
+
+Project      : TravelMate - Travel Booking System
+Language     : Python 3.10+
+Database     : SQL Server Express (localhost\SQLEXPRESS) via pyodbc
+Interface    : Console menu-driven
+Architecture : Entity -> DAO (interface + implementation) -> Main module
+Testing      : unittest (26 tests)
+Last updated : 09-Dec-2026
+
+--------------------------------------------------------------------------------
+1. WHAT THE PROJECT IS
+--------------------------------------------------------------------------------
+
+TravelMate is a console-based travel booking system for a travel agency
+(Wayfarer Journeys). The user is agency staff working from a terminal.
+The system replaces per-agent spreadsheets with one shared SQL Server database.
+
+The application does four core jobs:
+
+  1. Manage customers  - register, view, update, delete.
+  2. Manage inventory  - flights (seats), hotels (rooms), tours (slots).
+  3. Book components   - create and cancel bookings, automatically updating
+                         availability in the same transaction.
+  4. Take payments     - partial payments, balance tracking, automatic
+                         confirmation, and simple reports.
+
+Out of scope for v1:
+  - GUI or web front-end
+  - Login / roles
+  - Real payment gateway
+  - Email / SMS notifications
+  - Refund calculation on cancellation (listed as a future enhancement)
+
+
+--------------------------------------------------------------------------------
+2. ARCHITECTURE
+--------------------------------------------------------------------------------
+
+                        +--------------------------------------+
+                        |            MainModule.py             |
+                        |  menus, input validation, messages   |
+                        +------------------+-------------------+
+                                           | calls service methods
+                        +------------------v-------------------+
+                        |         dao/ (service layer)         |
+                        |  I*Service      = abstract contract  |
+                        |  *ServiceImpl   = SQL Server logic   |
+                        +------------------+-------------------+
+                                           | get_connection()
+                        +------------------v-------------------+
+                        |                util/                 |
+                        |  DBConnUtil -> PropertyUtil          |
+                        |  -> db.properties -> pyodbc          |
+                        +------------------+-------------------+
+                                           |
+                                 +---------v----------+
+                                 | SQL Server database |
+                                 |      TravelMate     |
+                                 +--------------------+
+
+  entity/    = data objects passed between layers
+  exception/ = domain errors raised by the DAO, caught by MainModule
+  test/      = unittest suite that exercises the DAO and the database
+
+
+Layer responsibilities:
+
+  Layer        Responsibility                              Depends on
+  -----------  ------------------------------------------  -------------------
+  MainModule   User interaction only                       services, entities,
+                                                           exceptions
+  dao          Business rules and SQL                      entities,
+                                                           exceptions,
+                                                           DBConnUtil
+  entity       Hold data and print nicely                  nothing
+  exception    Describe failures                           nothing
+  util         Connection / configuration plumbing         db.properties,
+                                                           pyodbc
+  test         Verify behaviour                            all of the above
+                                                           except the menu
+
+Why interfaces?
+  ICustomerService, IFlightService, etc. define WHAT a service does.
+  CustomerServiceImpl, FlightServiceImpl, etc. define HOW it does it with
+  SQL Server. MainModule depends only on the interface, so the database can
+  be swapped (for example to MySQL) by replacing the implementations.
+
+
+--------------------------------------------------------------------------------
+3. HOW A REQUEST FLOWS
+--------------------------------------------------------------------------------
+
+3.1 Creating a booking (the most important flow)
+
+  1. User selects 5 -> 1 (New booking) and enters customer ID, booking type,
+     reference ID, quantity and (for hotels) nights.
+  2. MainModule.booking_menu() calls
+     BookingServiceImpl.create_booking(...).
+  3. The service opens a connection with DBConnUtil.get_connection().
+  4. PropertyUtil reads util/db.properties and builds the ODBC string:
+        DRIVER={ODBC Driver 17 for SQL Server};
+        SERVER=localhost\SQLEXPRESS;DATABASE=TravelMate;
+        Trusted_Connection=yes;TrustServerCertificate=yes;
+  5. SQL Server is queried inside an explicit transaction:
+       - the customer exists?
+       - the inventory row is read with WITH (UPDLOCK, ROWLOCK)
+       - availability is checked against the requested quantity
+       - the total is calculated from the DATABASE price, not user input
+       - availability is decremented
+       - the Booking row is inserted as Pending
+  6. commit() on success, rollback() on any error.
+  7. A Booking entity is returned and printed by MainModule.
+  8. If something fails, a custom exception is raised and MainModule prints
+     a friendly "[!] ..." message. The menu keeps running.
+
+3.2 Cancelling a booking
+
+  BookingServiceImpl.cancel_booking() locks the booking row, refuses a second
+  cancellation, adds Quantity back to the correct inventory table, and sets
+  Status = 'Cancelled' - all in one transaction.
+
+3.3 Making a payment
+
+  PaymentServiceImpl.make_payment() locks the booking row, rejects cancelled
+  bookings and overpayments, inserts the Payment row, and if the total paid
+  reaches TotalAmount it sets Status = 'Confirmed' in the same transaction.
+
+3.4 Connection failure
+
+  If db.properties is missing or SQL Server is down, PropertyUtil/DBConnUtil
+  raise DatabaseConnectionException. MainModule catches it and prints a
+  readable message. No raw stack trace is shown to the user.
+
+
+--------------------------------------------------------------------------------
+4. DATABASE DESIGN
+--------------------------------------------------------------------------------
+
+  Table       Key columns                                   Purpose
+  ----------  --------------------------------------------  ------------------
+  Customer    CustomerID (PK), Email (unique),             Travellers
+              PassportNumber (unique)
+  Flight      FlightID (PK), FlightNumber (unique),         Flight inventory
+              SeatsAvailable, Price
+  Hotel       HotelID (PK), RoomsAvailable,                 Hotel inventory
+              PricePerNight
+  Tour        TourID (PK), SlotsAvailable, Price            Tour inventory
+  Booking     BookingID (PK), CustomerID (FK),              One booked
+              BookingType, ReferenceID, Quantity, Nights,    component
+              Status, TotalAmount
+  Payment     PaymentID (PK), BookingID (FK),               Money received
+              AmountPaid, PaymentDate, Method
+
+Relationships:
+
+  Customer 1 ----- N Booking        one customer has many bookings
+  Booking  1 ----- N Payment        a booking can be paid in parts
+  Booking --> Flight / Hotel / Tour polymorphic:
+      BookingType ('Flight'|'Hotel'|'Tour') says which table ReferenceID
+      points to. A real foreign key is impossible, so the DAO validates the
+      reference before inserting.
+
+Status values:
+  Pending   -> newly created booking
+  Confirmed -> total payments reached TotalAmount
+  Cancelled -> booking cancelled; availability restored; cannot be paid again
+
+Payment methods:
+  Card | UPI | NetBanking | Cash
+
+Data types of note:
+  Prices and amounts : DECIMAL(10,2) in SQL, Decimal in Python
+  Dates              : DATETIME in SQL, datetime in Python
+
+
+--------------------------------------------------------------------------------
+5. EVERY FILE EXPLAINED
+--------------------------------------------------------------------------------
+
+5.1 ROOT FILES
+
+  TravelMate.sql
+      Creates the TravelMate database, drops old tables in dependency order,
+      creates the 6 tables with all constraints, and inserts sample data:
+      5 customers, 6 flights, 5 hotels, 5 tours, 4 bookings, 3 payments.
+      It can be re-run safely. Run once with sqlcmd or SQL Server Management
+      Studio.
+
+  MainModule.py
+      The console entry point. Contains all menus, input helpers and
+      exception handling. Run with: python MainModule.py
+
+  requirements.txt
+      Lists pyodbc>=5.0. Used by: pip install -r requirements.txt
+
+  .gitignore
+      Excludes __pycache__, venv folders and, most importantly,
+      util/db.properties, so credentials never reach GitHub.
+
+  README.md
+      Setup instructions, features, test list and design notes.
+
+  plan.md
+      Phase-by-phase implementation status and documented decisions.
+
+  __init__.py
+      Marks the project root as a package.
+
+
+5.2 entity/ - DATA OBJECTS
+
+  Each class has private attributes (for example __customer_id), @property
+  getters/setters, an __init__ with default values, and __str__ for clean
+  console output.
+
+  __init__.py
+      Package marker.
+
+  Customer.py
+      Class Customer: customer_id, first_name, last_name, email,
+      passport_number.
+
+  Flight.py
+      Class Flight: flight_id, flight_number, origin, destination,
+      departure_time, seats_available, price (Decimal).
+
+  Hotel.py
+      Class Hotel: hotel_id, hotel_name, city, rooms_available,
+      price_per_night.
+
+  Tour.py
+      Class Tour: tour_id, tour_name, city, slots_available, price.
+
+  Booking.py
+      Class Booking: booking_id, customer_id, booking_date, booking_type,
+      reference_id, quantity, nights, status, total_amount.
+
+  Payment.py
+      Class Payment: payment_id, booking_id, amount_paid, payment_date,
+      method.
+
+  Used by: MainModule, all DAO implementations and the tests.
+  Why they exist: they keep raw SQL rows out of the user interface.
+
+
+5.3 exception/ - DOMAIN ERRORS
+
+  All custom exceptions extend Exception and carry a friendly message.
+  MainModule catches them as one group.
+
+  __init__.py
+      Package marker.
+
+  CustomerNotFoundException.py
+      Customer ID does not exist.
+
+  FlightNotFoundException.py
+      Flight ID does not exist.
+
+  HotelNotFoundException.py
+      Hotel ID does not exist.
+
+  TourNotFoundException.py
+      Tour ID does not exist.
+
+  BookingException.py
+      Booking missing, already cancelled, invalid type, or deleting a
+      customer who still has active bookings.
+
+  PaymentException.py
+      Overpayment, payment on a cancelled booking, invalid amount or method.
+
+  InsufficientAvailabilityException.py
+      Not enough seats / rooms / slots left.
+
+  DatabaseConnectionException.py
+      Missing config file, bad credentials, or server unreachable.
+
+  DuplicateRecordException.py
+      Duplicate email, passport number or flight number. This one is extra
+      on top of the 8 specified exceptions; it turns a raw database
+      integrity error into a readable domain error.
+
+
+5.4 util/ - PLUMBING
+
+  __init__.py
+      Package marker.
+
+  PropertyUtil.py
+      Reads util/db.properties, validates the [db] section and required
+      keys (driver, server, database), supports Windows trusted
+      authentication or SQL user/password, appends TrustServerCertificate,
+      and returns a ready ODBC connection string.
+      Raises DatabaseConnectionException if the file or a key is missing.
+
+  DBConnUtil.py
+      get_connection() calls PropertyUtil, opens pyodbc.connect(...) with a
+      10-second timeout, and wraps pyodbc failures in
+      DatabaseConnectionException.
+      Used by every *ServiceImpl.
+
+  db.properties
+      Local settings for localhost\SQLEXPRESS using Windows authentication.
+      This file is git-ignored.
+
+  db.properties.example
+      Committed template that shows the expected keys. Copy it to
+      db.properties and edit it.
+
+
+5.5 dao/ - INTERFACES (abstract contracts)
+
+  __init__.py
+      Package marker.
+
+  ICustomerService.py
+      register_customer, get_customer_by_id, get_all_customers,
+      update_customer, delete_customer.
+
+  IFlightService.py
+      add_flight, get_flight_by_id, search_flights, get_all_flights,
+      update_seats, update_flight, delete_flight.
+
+  IHotelService.py
+      add_hotel, get_hotel_by_id, search_hotels_by_city, get_all_hotels,
+      update_rooms, update_hotel, delete_hotel.
+
+  ITourService.py
+      add_tour, get_tour_by_id, search_tours_by_city, get_all_tours,
+      update_slots, update_tour, delete_tour.
+
+  IBookingService.py
+      create_booking, get_booking_by_id, get_bookings_by_customer,
+      cancel_booking, confirm_booking, get_all_bookings, plus the three
+      report methods (bookings by type, most booked destination,
+      bookings per customer).
+
+  IPaymentService.py
+      make_payment, get_payments_by_booking, get_balance_due,
+      get_total_revenue.
+
+
+5.6 dao/ - IMPLEMENTATIONS (SQL Server logic)
+
+  CustomerServiceImpl.py
+      Customer CRUD.
+      - Pre-checks duplicate email/passport before inserting.
+      - Uses OUTPUT INSERTED.CustomerID to get the generated key.
+      - Blocks deletion if the customer has active bookings.
+      - When only cancelled bookings remain, deletes their payments and
+        booking rows first so the customer can be removed without an FK error.
+
+  FlightServiceImpl.py
+      Flight CRUD and search.
+      - search_flights(origin, destination, date) filters by route and,
+        when a date is supplied, by CAST(DepartureTime AS DATE).
+      - update_seats(flight_id, delta) performs a guarded update
+        (SeatsAvailable + delta >= 0). If no row is updated it checks whether
+        the flight exists, then raises FlightNotFoundException or
+        InsufficientAvailabilityException.
+      - Duplicate flight numbers raise DuplicateRecordException.
+
+  HotelServiceImpl.py
+      Hotel CRUD and search by city.
+      - update_rooms(hotel_id, delta) uses the same guarded-update pattern
+        with RoomsAvailable.
+
+  TourServiceImpl.py
+      Tour CRUD and search by city.
+      - update_slots(tour_id, delta) uses the same guarded-update pattern
+        with SlotsAvailable.
+
+  BookingServiceImpl.py
+      The core business flow.
+      - create_booking(customer_id, booking_type, reference_id,
+        quantity=1, nights=1):
+          * normalises the booking type (Flight / Hotel / Tour)
+          * opens a transaction (autocommit = False)
+          * verifies the customer exists
+          * reads the inventory row WITH (UPDLOCK, ROWLOCK)
+          * checks departure time for flights
+          * checks availability
+          * calculates the total from the database price:
+              Flight = Price x quantity
+              Hotel  = PricePerNight x nights x quantity
+              Tour   = Price x quantity
+          * decrements availability
+          * inserts the Booking as Pending
+          * commits, or rolls back on any exception
+      - get_booking_by_id / get_bookings_by_customer / get_all_bookings.
+      - cancel_booking:
+          * locks the booking row
+          * refuses a second cancellation
+          * adds Quantity back to SeatsAvailable / RoomsAvailable /
+            SlotsAvailable
+          * sets Status = 'Cancelled'
+      - confirm_booking: sets Status = 'Confirmed' unless cancelled.
+      - Reports:
+          * get_bookings_by_type()          -> GROUP BY BookingType
+          * get_most_booked_destination()   -> flight Destination plus hotel
+                                               and tour City, grouped, TOP 1
+          * get_bookings_per_customer()     -> LEFT JOIN so customers with
+                                               zero bookings still appear
+
+  PaymentServiceImpl.py
+      - make_payment(booking_id, amount, method):
+          * validates and canonicalises the method
+            (Card / UPI / NetBanking / Cash)
+          * opens a transaction and locks the booking row
+          * rejects cancelled bookings
+          * calculates balance = TotalAmount - SUM(AmountPaid)
+          * rejects non-positive amounts, overpayment and already-paid
+            bookings
+          * inserts the Payment row
+          * sets Status = 'Confirmed' when fully paid
+          * commits, or rolls back on error
+      - get_payments_by_booking / get_balance_due.
+      - get_total_revenue: SUM(AmountPaid) across all payments.
+
+
+5.7 MainModule.py - THE CONSOLE APPLICATION
+
+  Input helpers:
+      read_int        loop until a valid whole number is entered
+      read_decimal    loop until a valid amount is entered
+      read_text       loop until non-empty text, supports defaults
+      read_datetime   parse YYYY-MM-DD HH:MM (or date only)
+      read_optional_date  blank returns None
+      confirm         yes/no confirmation for destructive actions
+
+  HANDLED_EXCEPTIONS
+      A tuple of every custom exception, so each submenu can catch them in
+      one place and print "[!] <message>".
+
+  TravelMateApp
+      - __init__ creates the six service objects.
+      - run() is the main menu:
+            1. Customer Management
+            2. Flight Management
+            3. Hotel Management
+            4. Tour Management
+            5. Booking Management
+            6. Payment Management
+            7. Reports
+            0. Exit
+      - customer_menu, flight_menu, hotel_menu, tour_menu, booking_menu,
+        payment_menu and reports_menu each loop until "0. Back".
+      - Every action is inside try/except, so a failure returns to the
+        menu instead of terminating the app.
+      - reports_menu prints total revenue, bookings by type, most booked
+        destination and bookings per customer.
+
+  main()
+      Prints the welcome banner and calls TravelMateApp().run() inside
+      an if __name__ == "__main__" guard.
+
+
+5.8 test/ - UNIT TESTS (26 tests)
+
+  __init__.py
+      Package marker.
+
+  TestCustomer.py
+      - register succeeds
+      - duplicate email is rejected
+      - unknown customer raises
+      - update works
+      - delete works
+
+  TestFlight.py
+      - add and get
+      - search by route and date
+      - unknown flight raises
+      - seat update (down and up)
+      - seats cannot go negative
+      - delete works
+
+  TestBooking.py
+      - booking reduces availability and calculates the total
+      - hotel total uses nights x rooms and reduces rooms
+      - tour total and slot reduction
+      - cancel restores availability and sets Cancelled
+      - a booking cannot be cancelled twice
+      - overbooking raises and leaves availability unchanged
+      - a past flight cannot be booked
+      - an invalid booking type is rejected
+      - a customer with only cancelled bookings can be deleted
+
+  TestPayment.py
+      - partial payment keeps the booking Pending
+      - full payment confirms the booking
+      - overpayment is rejected
+      - payment on a cancelled booking is rejected
+      - invalid payment method is rejected
+      - total revenue includes the payment
+
+  Test isolation:
+      Each test creates uniquely named records (uuid in the email, passport
+      and flight number) and tearDown deletes them in FK-safe order:
+      payments -> bookings -> inventory -> customer.
+      Sample data is never modified, so the suite can run repeatedly.
+
+  Run with:
+      python -m unittest discover -s test -v
+
+
+--------------------------------------------------------------------------------
+6. BUSINESS RULES IMPLEMENTED
+--------------------------------------------------------------------------------
+
+  1. A customer must exist before booking.
+  2. BookingType must be Flight, Hotel or Tour, and ReferenceID must exist
+     in the matching table.
+  3. A booking is rejected if availability is less than the requested
+     quantity.
+  4. Totals are always calculated by the system from the database price:
+        Flight = Price x seats
+        Hotel  = PricePerNight x nights x rooms
+        Tour   = Price x slots
+  5. A new booking is Pending. It becomes Confirmed when total payments
+     reach TotalAmount.
+  6. Payments are rejected when:
+        - the booking is Cancelled
+        - the amount is not positive
+        - the amount exceeds the balance due
+        - the payment method is invalid
+  7. Cancelling a booking restores seats / rooms / slots and sets the status
+     to Cancelled. A cancelled booking cannot be paid or cancelled again.
+  8. Email and passport number are unique per customer.
+  9. A flight whose DepartureTime is in the past cannot be booked.
+ 10. A customer with active bookings cannot be deleted.
+
+
+--------------------------------------------------------------------------------
+7. KEY DESIGN DECISIONS
+--------------------------------------------------------------------------------
+
+  Interfaces + implementations
+      Layered, contract-first design; the database can be swapped without
+      touching MainModule.
+
+  autocommit = False with explicit commit/rollback
+      Booking, cancellation and payment each touch multiple tables, so they
+      must succeed or fail as a unit.
+
+  WITH (UPDLOCK, ROWLOCK)
+      SQL Server has no FOR UPDATE. Locking the inventory/booking row before
+      changing it prevents two agents from overselling the last seat.
+
+  Price read from the database, never from user input
+      Satisfies the requirement that package pricing cannot be
+      under-calculated by mistake.
+
+  OUTPUT INSERTED.<id>
+      Safely retrieves generated identity values after an insert.
+
+  Booking.Quantity and Booking.Nights stored in the table
+      Cancellation must know exactly how many seats/rooms/slots to restore,
+      and hotel pricing depends on the number of nights. Both default to 1.
+
+  Payment auto-confirms the booking at full total
+      Matches the stated business rule without a manual confirmation step.
+
+  Custom exceptions everywhere
+      The console shows friendly messages, never raw database errors or
+      stack traces.
+
+
+--------------------------------------------------------------------------------
+8. HOW TO RUN
+--------------------------------------------------------------------------------
+
+  Prerequisites:
+      - Python 3.10 or newer
+      - SQL Server Express (localhost\SQLEXPRESS)
+      - ODBC Driver 17 for SQL Server (18 also works)
+      - pyodbc
+
+  Setup:
+      python -m venv venv
+      venv\Scripts\activate
+      pip install -r requirements.txt
+
+  Create the database (once):
+      sqlcmd -S localhost\SQLEXPRESS -E -C -i TravelMate.sql
+
+  Configure the connection:
+      Edit util/db.properties. The current file uses:
+          driver=ODBC Driver 17 for SQL Server
+          server=localhost\SQLEXPRESS
+          database=TravelMate
+          trusted_connection=yes
+          trust_server_certificate=yes
+      For SQL authentication, set trusted_connection=no and add user/password.
+
+  Run the application:
+      python MainModule.py
+
+  Run the tests:
+      python -m unittest discover -s test -v
+
+
+--------------------------------------------------------------------------------
+9. CURRENT VERIFICATION STATUS
+--------------------------------------------------------------------------------
+
+  Database : TravelMate created on localhost\SQLEXPRESS with the requested
+             sample data (5 customers, 6 flights, 5 hotels, 5 tours,
+             4 bookings, 3 payments).
+  Tests    : 26 tests, all passing.
+  App      : starts, displays the menu and exits cleanly.
+  Reports  : revenue 27000.00; bookings by type Flight 1 / Hotel 1 / Tour 2;
+             top destination and per-customer counts verified.
+
+================================================================================
+              END OF TRAVELMATE PROJECT EXPLANATION
+================================================================================
