@@ -1,0 +1,31 @@
+# ---------------------------------------------------------------------------
+# Data Privacy and Consent Management System - sample settings file
+# Copy this file to config/db.properties and fill in your local values.
+# Never commit config/db.properties with real credentials.
+# Environment variables can override any value:
+#   PRIVACY_DB_SERVER, PRIVACY_DB_PASSWORD, PRIVACY_MONGO_URI, ...
+# ---------------------------------------------------------------------------
+
+# auto = try SQL Server, fall back to the in-memory demo store.
+# Other values: sqlserver | memory
+app.mode=auto
+
+# ---------------------------------------------------------------- SQL Server
+db.driver=ODBC Driver 18 for SQL Server
+db.server=localhost
+db.database=privacy_consent_db
+
+# Use Windows authentication (true) OR SQL authentication (false + user/password).
+db.integrated_security=false
+db.user=sa
+db.password=CHANGE_ME
+
+db.encrypt=yes
+db.trust_server_certificate=yes
+db.connection_timeout=5
+
+# ------------------------------------------------------------------- MongoDB
+# Local MongoDB or an Atlas connection string.
+mongo.uri=mongodb://localhost:27017
+mongo.database=privacy_consent_logs
+mongo.timeout_ms=2000

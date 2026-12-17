@@ -1,0 +1,6 @@
+# SQL Server and MongoDB drivers
+pyodbc>=5.1.0
+pymongo>=4.6.0
+
+# Optional test runner; the suite also runs with `python -m unittest`.
+pytest>=8.0.0
